@@ -1,5 +1,5 @@
-# X64Dbg MCP Server (plugin)
-This project is a starting point for building an MCP (Memory Command Protocol) server plugin for x96/x64/x32dbg https://github.com/x64dbg/x64dbg/ using C# on the classic Windows-only .NET Framework platform (No ASP.NET Core hosting required).
+# EricParker (@eatericparker)'s Remote MCP for x64dbg (based on AgentSmithers)
+This is EricParker's remote MCP (Memory Command Protocol) plugin for x96/x64/x32dbg https://github.com/x64dbg/x64dbg/, based on AgentSmithers' original x64DbgMCPServer and substantially extended for reverse-connect workflows, file transfer, and richer automation on the classic Windows-only .NET Framework platform (no ASP.NET Core hosting required).
 
 The plugin acts as a lightweight HTTP interface bridge between an MCP client and the debugger, allowing you to have an LLM MCP client interactively send commands to inspect memory, disassemble, query registers, manipulate labels/comments, and more—all remotely and programmatically.
 
@@ -14,13 +14,16 @@ On top of essential bindings to the x64dbg debugger engine, this template offers
 * ✅ Bi-directional AI/LLM command support
 * ✅ Plugin reload without restarting x64dbg
 * ✅ Expression function and menu extension support
+* ✅ **Remote VM debugging** with reverse-connect relay server
+* ✅ **File transfer** - Upload executables/DLLs to VM, download dumps to host
+* ✅ **Scylla dump support** - Dump unpacked processes back to host
 
 ## Cursor Support
 Cursor Connection:
 ```json
 {
   "mcpServers": {
-    "AgentSmithers X64Dbg MCP Server": {
+    "EricParker Remote MCP (x64dbg)": {
       "url": "http://127.0.0.1:50300/sse"
     }
   }
@@ -57,7 +60,7 @@ Claude Configuration Connection:
 ```
 {
   "mcpServers": {
-    "AgentSmithers x64Dbg STDIO<->SSE": {
+    "EricParker x64Dbg STDIO<->SSE": {
       "command": "C:\\MCPProxy-STDIO-to-SSE.exe",
       "args": ["http://localhost:50300"]
     }
@@ -68,7 +71,152 @@ Claude Configuration Connection:
 
 Known: Context deadline exceeded (timeout) issue with directly using SSE.
 
-# X64Dbg MCP Client - Need a client to sample?
+---
+
+## Remote VM Debugging (Reverse Mode)
+
+For scenarios where x64dbg runs inside a VM that cannot accept inbound connections (e.g., NAT'd VM), use the **reverse-connect relay server**. The relay runs on your host machine (Linux/Windows/macOS), and the x64dbg plugin connects outbound to it.
+
+### Architecture
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                         HOST (Linux/Windows)                         │
+│                                                                      │
+│  ┌──────────────┐         ┌─────────────────────────────────────┐  │
+│  │ AI Assistant │◄──MCP──►│       Rust Relay Server             │  │
+│  │ (Claude,etc) │         │  - SSE endpoint for MCP clients     │  │
+│  └──────────────┘         │  - Command queue for VM             │  │
+│                           │  - File upload/download handling    │  │
+│  ┌──────────────┐         │  - Port 50301                       │  │
+│  │ Downloads/   │◄────────│                                     │  │
+│  │ Uploads Dir  │         └──────────────────▲──────────────────┘  │
+│  └──────────────┘                            │                      │
+└──────────────────────────────────────────────┼──────────────────────┘
+                                               │ HTTP Poll/Push
+                    ┌──────────────────────────┘ (VM initiates)
+                    │
+┌───────────────────┼─────────────────────────────────────────────────┐
+│   WINDOWS VM      ▼                                                  │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │                    x64dbg + Plugin                           │   │
+│  │  ┌─────────────────────┐    ┌──────────────────────────┐   │   │
+│  │  │ ReversePollerClient │───►│ All existing commands    │   │   │
+│  │  │ - Polls host        │    │ + File transfer commands │   │   │
+│  │  │ - Pushes results    │    │ + Scylla dump support    │   │   │
+│  │  │ - File transfers    │    │ + DLL injection          │   │   │
+│  │  └─────────────────────┘    └──────────────────────────┘   │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### Building the Relay Server
+
+The relay server is written in Rust for cross-platform support and safety.
+
+```bash
+cd relay-server
+cargo build --release
+```
+
+The binary will be at `relay-server/target/release/relay-server` (or `.exe` on Windows).
+
+### Running the Relay Server
+
+```bash
+# Basic usage
+./relay-server --port 50301 --token your-secret-token
+
+# With custom directories
+./relay-server --port 50301 --token mysecret --uploads-dir ./uploads --downloads-dir ./downloads
+
+# Using environment variable for token
+RELAY_TOKEN=mysecret ./relay-server --port 50301
+```
+
+**Endpoints provided by the relay:**
+- `GET /sse/` - MCP SSE connection for AI assistants
+- `POST /message?sessionId=...` - MCP message endpoint
+- `POST /api/poll` - VM polls for commands (long-polling)
+- `POST /api/result` - VM pushes command results
+- `GET /api/status` - Health check
+- `POST/GET /api/file/*` - File transfer endpoints
+
+### Connecting x64dbg to the Relay
+
+In x64dbg, use the command:
+```
+StartReverseMode http://host-ip:50301 your-secret-token
+```
+
+Or via MCP:
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "StartReverseMode",
+    "arguments": {
+      "hostUrl": "http://192.168.1.100:50301",
+      "authToken": "your-secret-token"
+    }
+  }
+}
+```
+
+### MCP Client Configuration (for Relay)
+
+Configure your MCP client to connect to the relay server instead of directly to x64dbg:
+
+**Cursor:**
+```json
+{
+  "mcpServers": {
+    "x64dbg-relay": {
+      "url": "http://localhost:50301/sse"
+    }
+  }
+}
+```
+
+**Claude Desktop (via MCPProxy):**
+```json
+{
+  "mcpServers": {
+    "x64dbg-relay": {
+      "command": "C:\\MCPProxy-STDIO-to-SSE.exe",
+      "args": ["http://localhost:50301"]
+    }
+  }
+}
+```
+
+### New Commands for Remote Debugging
+
+| Command | Description |
+|---------|-------------|
+| `StartReverseMode` | Connect to relay server |
+| `StopReverseMode` | Disconnect from relay |
+| `ReverseModeStatus` | Check connection status |
+| `UploadAndDebug` | Download file from host, debug in x64dbg |
+| `UploadAndRun` | Download file from host, run without debugging |
+| `UploadDllAndInject` | Download DLL from host, inject into process |
+| `ScyllaDumpToHost` | Dump process using Scylla, upload to host |
+| `MemoryDumpToHost` | Dump memory region, upload to host |
+| `ListHostUploads` | List files available for download from host |
+| `ListHostDownloads` | List files uploaded to host |
+
+### File Transfer Workflow
+
+**Uploading a file to the VM for debugging:**
+1. Place the file in the relay's `uploads/` directory
+2. Use `UploadAndDebug filename.exe` or `UploadAndRun filename.exe`
+
+**Downloading dumps from the VM:**
+1. Use `ScyllaDumpToHost output.exe` or `MemoryDumpToHost 0x401000 0x1000 dump.bin`
+2. Files appear in the relay's `downloads/` directory
+
+---
+
+# Remote MCP Client - Need a sample client?
 [mcp-csharp-sdk-client.zip](https://github.com/user-attachments/files/19697365/mcp-csharp-sdk-client.zip)
 
 Open the project
@@ -80,9 +228,9 @@ Hit start debug on the client and the AI should automatically execute the Prompt
 
 ![image](https://github.com/user-attachments/assets/ebf2ad81-0672-4ceb-be6e-a44c625cd6d0)
 
-Access the latest sample client to use as a starting point of integration with this project: https://github.com/AgentSmithers/mcp-csharp-sdk-client/
+Upstream sample client (AgentSmithers): https://github.com/AgentSmithers/mcp-csharp-sdk-client/
 
-## Sample Conversations:
+## Sample Conversations (upstream)
 ### AI Tasked with loading a file, counting the internal modules and begin labeling important material functions.
 https://github.com/AgentSmithers/x64DbgMCPServer/blob/master/Sample1
 
@@ -90,13 +238,17 @@ https://github.com/AgentSmithers/x64DbgMCPServer/blob/master/Sample1
 https://github.com/AgentSmithers/x64DbgMCPServer/blob/master/Sample2
 
 ## Prerequisites
-To build and run this project, you'll need:
+
+**For the x64dbg plugin:**
 - Visual Studio Build Tools (2019 v16.7 or later)
 - .NET Framework 4.7.2 SDK
 - 3F/DllExport
 
+**For the relay server (optional, for remote VM debugging):**
+- Rust 1.70+ (install from https://rustup.rs)
+
 ## Getting Started
-Clone or fork the project: git clone https://github.com/AgentSmithers/x64DbgMCPServer
+Clone or fork this repository.
 
 Download [DLlExport.bat](https://github.com/3F/DllExport/releases/download/1.8/DllExport.bat) and place it in the root folder of the project (Where the solutions[.sln] file is located). Then, run the `DllExport.bat`.
 
@@ -209,7 +361,7 @@ If upon launch x64/x32 dbg crashes, ensure the DLL's are not being blocked by wi
 This causes .NET Framework to refuse loading the assemblies for security reasons.
 
 ## Special thanks
-⚡ With the help of DotNetPluginCS by Adams85. That and roughly ~20 hours of focused coding, MCP Protocol review resulted in a decent proof-of-concept self-contained HTTP MCP server plugin for x64dbg.
+⚡ Based on AgentSmithers' x64DbgMCPServer and DotNetPluginCS by Adams85. That and roughly ~20 hours of focused coding, MCP Protocol review resulted in a decent proof-of-concept self-contained HTTP MCP server plugin for x64dbg.
 
 ## Integration Notes
 One of the most satisfying aspects of this project was overcoming the challenge of building an HTTP server entirely self-contained — no Kestrel, no ASP.NET, just raw HttpListener powering your reverse engineering automation.

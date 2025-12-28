@@ -1,0 +1,22 @@
+# x64dbg MCP Relay Server Configuration
+
+[server]
+# Host address to bind to
+host = "0.0.0.0"
+# Port to listen on
+port = 50301
+# Command queue buffer size
+queue_size = 100
+
+[security]
+# Pre-shared authentication token (can also be set via --token or RELAY_TOKEN env var)
+# token = "your-secret-token-here"
+
+# Token validity window in seconds (for HMAC-based tokens)
+token_validity_secs = 300
+
+[files]
+# Directory for files to upload to VM
+uploads_dir = "./uploads"
+# Directory for files downloaded from VM
+downloads_dir = "./downloads"

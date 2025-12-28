@@ -1,6 +1,7 @@
 ﻿using DotNetPlugin.NativeBindings.SDK;
 using Microsoft.Win32;
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -10,6 +11,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace DotNetPlugin
@@ -112,6 +114,8 @@ namespace DotNetPlugin
         }
 
         private bool _isRunning = false;
+        private Timer _heartbeatTimer;
+        private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
 
         public void Start()
         {
@@ -126,6 +130,7 @@ namespace DotNetPlugin
                 _listener.Start();
                 _listener.BeginGetContext(OnRequest, null);
                 _isRunning = true;
+                StartHeartbeat();
                 Console.WriteLine("MCP server started. CurrentlyDebugging: " + Bridge.DbgIsDebugging() + " IsRunning: " + Bridge.DbgIsRunning());
             }
             catch (Exception ex)
@@ -147,6 +152,7 @@ namespace DotNetPlugin
             {
                 // prevent re-arming new contexts while stopping
                 _isRunning = false;
+                StopHeartbeat();
 
                 // stop listener first to abort pending accepts
                 _listener.Stop();
@@ -192,7 +198,160 @@ namespace DotNetPlugin
     }
 
         static bool pDebug = false;
-    private static readonly Dictionary<string, StreamWriter> _sseSessions = new Dictionary<string, StreamWriter>();
+        private static readonly Dictionary<string, StreamWriter> _sseSessions = new Dictionary<string, StreamWriter>();
+
+        private static bool HasSession(string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId))
+                return false;
+
+            lock (_sseSessions)
+            {
+                return _sseSessions.ContainsKey(sessionId);
+            }
+        }
+
+        private static void AddSession(string sessionId, StreamWriter writer)
+        {
+            lock (_sseSessions)
+            {
+                _sseSessions[sessionId] = writer;
+            }
+        }
+
+        private static void RemoveSession(string sessionId)
+        {
+            lock (_sseSessions)
+            {
+                if (_sseSessions.TryGetValue(sessionId, out var writer))
+                {
+                    try { writer.Dispose(); } catch { }
+                    _sseSessions.Remove(sessionId);
+                }
+            }
+        }
+
+        private static bool TrySendSse(string sessionId, string data, object id = null, string eventName = null)
+        {
+            lock (_sseSessions)
+            {
+                if (!_sseSessions.TryGetValue(sessionId, out var writer))
+                    return false;
+
+                try
+                {
+                    if (!string.IsNullOrEmpty(eventName))
+                        writer.Write($"event: {eventName}\n");
+                    if (id != null)
+                        writer.Write($"id: {id}\n");
+                    writer.Write($"data: {data}\n\n");
+                    writer.Flush();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    try { writer.Dispose(); } catch { }
+                    _sseSessions.Remove(sessionId);
+                    Console.WriteLine($"SSE session write failed: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        private static bool TrySendComment(string sessionId, string comment)
+        {
+            lock (_sseSessions)
+            {
+                if (!_sseSessions.TryGetValue(sessionId, out var writer))
+                    return false;
+
+                try
+                {
+                    writer.Write($": {comment}\n\n");
+                    writer.Flush();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    try { writer.Dispose(); } catch { }
+                    _sseSessions.Remove(sessionId);
+                    Console.WriteLine($"SSE session write failed: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        private static Dictionary<string, object> AsDictionary(object value)
+        {
+            if (value is Dictionary<string, object> dict)
+                return dict;
+
+            if (value is IDictionary idict)
+            {
+                var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                foreach (DictionaryEntry entry in idict)
+                {
+                    if (entry.Key != null)
+                        result[entry.Key.ToString()] = entry.Value;
+                }
+                return result;
+            }
+
+            return null;
+        }
+
+        private static string[] GetParamsAsStrings(object paramsValue)
+        {
+            if (paramsValue == null)
+                return Array.Empty<string>();
+
+            if (paramsValue is object[] objArray)
+                return Array.ConvertAll(objArray, p => p?.ToString() ?? "");
+
+            if (paramsValue is IList list)
+            {
+                var result = new string[list.Count];
+                for (int i = 0; i < list.Count; i++)
+                    result[i] = list[i]?.ToString() ?? "";
+                return result;
+            }
+
+            if (paramsValue is IDictionary)
+                return Array.Empty<string>();
+
+            return new[] { paramsValue.ToString() };
+        }
+
+        private void StartHeartbeat()
+        {
+            _heartbeatTimer = new Timer(_ => SendHeartbeat(), null, HeartbeatInterval, HeartbeatInterval);
+        }
+
+        private void StopHeartbeat()
+        {
+            var timer = Interlocked.Exchange(ref _heartbeatTimer, null);
+            if (timer != null)
+            {
+                timer.Dispose();
+            }
+        }
+
+        private void SendHeartbeat()
+        {
+            if (!_isRunning)
+                return;
+
+            List<string> sessionIds;
+            lock (_sseSessions)
+            {
+                sessionIds = _sseSessions.Keys.ToList();
+            }
+
+            foreach (var sessionId in sessionIds)
+            {
+                TrySendComment(sessionId, "ping");
+            }
+        }
 
         private async void OnRequest(IAsyncResult ar) // Make async void for simplicity here, consider Task for robustness
         {
@@ -231,7 +390,6 @@ namespace DotNetPlugin
                 }
                 Console.WriteLine("=========================");
             }
-            string requestBody = null; // Variable to store the body
             ctx.Response.Headers["Server"] = "Kestrel";
 
             if (ctx.Request.HttpMethod == "POST")
@@ -241,81 +399,119 @@ namespace DotNetPlugin
                 if (path.StartsWith("/message"))
                 {
                     var query = ctx.Request.QueryString["sessionId"];
-                    if (string.IsNullOrWhiteSpace(query) || !_sseSessions.ContainsKey(query))
+                    if (!HasSession(query))
                     {
                         ctx.Response.StatusCode = 400;
-                        ctx.Response.OutputStream.Close();
+                        ctx.Response.Close();
                         return;
                     }
 
-                    using (var reader = new StreamReader(ctx.Request.InputStream))
+                    if (!ctx.Request.HasEntityBody)
                     {
-                        var jsonBody = reader.ReadToEnd();
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
 
-                        if (ctx.Request.HasEntityBody)
+                    string jsonBody;
+                    try
+                    {
+                        var encoding = ctx.Request.ContentEncoding ?? Encoding.UTF8;
+                        using (var reader = new StreamReader(ctx.Request.InputStream, encoding))
                         {
-                            if (pDebug)
-                            {
-                                Console.WriteLine("Body:");
-                                Debug.WriteLine("jsonBody:" + jsonBody);
-                            }
-                            //Console.WriteLine(jsonBody);
+                            jsonBody = reader.ReadToEnd();
                         }
-                        else
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("Failed to read request body: " + ex.Message);
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(jsonBody))
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    if (pDebug)
+                    {
+                        Console.WriteLine("Body:");
+                        Debug.WriteLine("jsonBody:" + jsonBody);
+                    }
+
+                    Dictionary<string, object> json;
+                    try
+                    {
+                        json = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(jsonBody);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("Failed to parse JSON body: " + ex.Message);
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    if (json == null)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    if (!String.IsNullOrEmpty(jsonBody))
+                    {
+                        if (pDebug)
                         {
-                            if (pDebug)
+                            PrettyPrintJson(jsonBody);
+                        }
+                    }
+
+                    object idValue = null;
+                    json.TryGetValue("id", out idValue);
+
+                    if (!json.TryGetValue("method", out var methodObj) || methodObj == null)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    string method = methodObj.ToString();
+                    json.TryGetValue("params", out var paramsValue);
+
+                    if (method == "rpc.discover")
+                    {
+                        var toolList = new List<object>();
+                        foreach (var cmd in _commands)
+                        {
+                            toolList.Add(new
                             {
-                                Console.WriteLine("No body.");
-                            }
+                                name = cmd.Key,
+                                parameters = new[] { "string[]" }
+                            });
                         }
 
-                        var json = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(jsonBody);
-
-                        if (!String.IsNullOrEmpty(jsonBody))
+                        var response = new
                         {
-                            if (pDebug)
-                            {
-                                PrettyPrintJson(jsonBody);
-                            }
-                        }
+                            jsonrpc = "2.0",
+                            id = idValue,
+                            result = toolList
+                        };
 
-                        string method = json["method"]?.ToString();
-                        var @params = json.ContainsKey("params") ? json["params"] as object[] : null;
+                        var sseData = new JavaScriptSerializer().Serialize(response);
 
-                        if (method == "rpc.discover")
-                        {
-                            var toolList = new List<object>();
-                            foreach (var cmd in _commands)
-                            {
-                                toolList.Add(new
-                                {
-                                    name = cmd.Key,
-                                    parameters = new[] { "string[]" }
-                                });
-                            }
+                        TrySendSse(query, sseData, idValue);
 
-                            var response = new
-                            {
-                                jsonrpc = "2.0",
-                                id = json["id"],
-                                result = toolList
-                            };
-
-                            var sseData = new JavaScriptSerializer().Serialize(response);
-
-                            lock (_sseSessions)
-                            {
-                                var writer = _sseSessions[query];
-                                writer.Write($"id: {json["id"]}\n");
-                                writer.Write($"data: {sseData}\n\n");
-                                writer.Flush();
-                            }
-
-                            ctx.Response.StatusCode = 202;
-                            ctx.Response.Close();
-                        }
-                        else if (method == "initialize")
-                        {
+                        ctx.Response.StatusCode = 202;
+                        ctx.Response.Close();
+                    }
+                    else if (method == "initialize")
+                    {
 
                             //POST / message?sessionId=nn-PaJBhGnUTSs8Wi9IYeA HTTP / 1.1
                             //Host: localhost: 50300
@@ -343,7 +539,7 @@ namespace DotNetPlugin
                                     var discoverResponse = new JavaScriptSerializer().Serialize(new
                                     {
                                         jsonrpc = "2.0",
-                                        id = json["id"],
+                                        id = idValue,
                                         result = new
                                         {
                                             protocolVersion = "2024-11-05",
@@ -353,13 +549,7 @@ namespace DotNetPlugin
                                         }
                                     });
 
-                                    StreamWriter writer;
-                                    lock (_sseSessions)
-                                    {
-                                        writer = _sseSessions[query];
-                                        writer.Write($"data: {discoverResponse}\n\n");
-                                        writer.Flush();
-                                    }
+                                    TrySendSse(query, discoverResponse);
 
                                     Debug.WriteLine("Responding with Session:" + query);
                                 }
@@ -550,20 +740,14 @@ namespace DotNetPlugin
                                 var discoverResponse = new JavaScriptSerializer().Serialize(new
                                 {
                                     jsonrpc = "2.0",
-                                    id = json["id"],
+                                    id = idValue,
                                     result = new
                                     {
                                         tools = toolsList.ToArray()
                                     }
                                 });
 
-                                StreamWriter writer;
-                                lock (_sseSessions)
-                                {
-                                    writer = _sseSessions[query];
-                                    writer.Write($"data: {discoverResponse}\n\n");
-                                    writer.Flush();
-                                }
+                                TrySendSse(query, discoverResponse);
                                 Debug.WriteLine("Responding with Session:" + query);
                             }
                             catch (Exception ex)
@@ -595,7 +779,7 @@ namespace DotNetPlugin
                             }
                             try
                             {
-                                Debug.WriteLine("Params: " + json["params"]);
+                                Debug.WriteLine("Params: " + paramsValue);
 
                                 string toolName = null;
                                 Dictionary<string, object> arguments = null;
@@ -604,22 +788,34 @@ namespace DotNetPlugin
 
                                 try
                                 {
-                                    // JavaScriptSerializer likely returns Dictionary<string, object> 
-                                    // rather than a strongly typed object, so use dictionary access
-                                    var paramsDict = json["params"] as Dictionary<string, object>;
-                                    if (paramsDict != null && paramsDict.ContainsKey("name"))
+                                    var paramsDict = AsDictionary(paramsValue);
+                                    if (paramsDict == null)
                                     {
-                                        toolName = paramsDict["name"].ToString();
+                                        throw new ArgumentException("Invalid request format: params must be an object");
+                                    }
 
-                                        if (paramsDict.ContainsKey("arguments"))
+                                    if (paramsDict.TryGetValue("name", out var nameValue))
+                                    {
+                                        toolName = nameValue?.ToString();
+                                    }
+
+                                    if (paramsDict.TryGetValue("arguments", out var argumentsValue))
+                                    {
+                                        arguments = AsDictionary(argumentsValue);
+                                        if (arguments == null)
                                         {
-                                            arguments = paramsDict["arguments"] as Dictionary<string, object>;
+                                            throw new ArgumentException("Invalid request format: arguments must be an object");
                                         }
                                     }
 
-                                    if (toolName == null || arguments == null)
+                                    if (toolName == null)
                                     {
-                                        throw new ArgumentException("Invalid request format: missing name or arguments");
+                                        throw new ArgumentException("Invalid request format: missing name");
+                                    }
+
+                                    if (arguments == null)
+                                    {
+                                        arguments = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                                     }
 
                                     // Handle Echo command specially
@@ -741,7 +937,7 @@ namespace DotNetPlugin
                                 var responseJson = new JavaScriptSerializer().Serialize(new
                                 {
                                     jsonrpc = "2.0",
-                                    id = json["id"],
+                                    id = idValue,
                                     result = new
                                     {
                                         content = new object[] {
@@ -754,13 +950,7 @@ namespace DotNetPlugin
                                     }
                                 });
 
-                                StreamWriter writer;
-                                lock (_sseSessions)
-                                {
-                                    writer = _sseSessions[query];
-                                    writer.Write($"data: {responseJson}\n\n");
-                                    writer.Flush();
-                                }
+                                TrySendSse(query, responseJson);
                                 Debug.WriteLine("Responding with Session:" + query);
                             }
                             catch (Exception ex)
@@ -769,7 +959,7 @@ namespace DotNetPlugin
                                 var errorJson = new JavaScriptSerializer().Serialize(new
                                 {
                                     jsonrpc = "2.0",
-                                    id = json["id"],
+                                    id = idValue,
                                     result = new
                                     {
                                         content = new object[] {
@@ -782,13 +972,7 @@ namespace DotNetPlugin
                                     }
                                 });
 
-                                StreamWriter writer;
-                                lock (_sseSessions)
-                                {
-                                    writer = _sseSessions[query];
-                                    writer.Write($"data: {errorJson}\n\n");
-                                    writer.Flush();
-                                }
+                                TrySendSse(query, errorJson);
 
                                 Console.WriteLine($"Error processing tools/call: {ex.Message}");
                             }
@@ -803,25 +987,19 @@ namespace DotNetPlugin
                         {
                             try
                             {
-                                string[] args = Array.ConvertAll(@params ?? new object[0], p => p?.ToString() ?? "");
+                                string[] args = GetParamsAsStrings(paramsValue);
                                 var result = methodInfo.Invoke(null, new object[] { args });
 
                                 var response = new
                                 {
                                     jsonrpc = "2.0",
-                                    id = json["id"],
+                                    id = idValue,
                                     result = result
                                 };
 
                                 var sseData = new JavaScriptSerializer().Serialize(response);
 
-                                lock (_sseSessions)
-                                {
-                                    var writer = _sseSessions[query];
-                                    writer.Write($"id: {json["id"]}\n");
-                                    writer.Write($"data: {sseData}\n\n");
-                                    writer.Flush();
-                                }
+                                TrySendSse(query, sseData, idValue);
 
                                 ctx.Response.StatusCode = 202;
                                 ctx.Response.Close();
@@ -831,19 +1009,13 @@ namespace DotNetPlugin
                                 var response = new
                                 {
                                     jsonrpc = "2.0",
-                                    id = json["id"],
+                                    id = idValue,
                                     error = new { code = -32603, message = ex.Message }
                                 };
 
                                 var sseData = new JavaScriptSerializer().Serialize(response);
 
-                                lock (_sseSessions)
-                                {
-                                    var writer = _sseSessions[query];
-                                    writer.Write($"id: {json["id"]}\n");
-                                    writer.Write($"data: {sseData}\n\n");
-                                    writer.Flush();
-                                }
+                                TrySendSse(query, sseData, idValue);
 
                                 ctx.Response.StatusCode = 500;
                                 ctx.Response.Close();
@@ -854,33 +1026,23 @@ namespace DotNetPlugin
                             var response = new
                             {
                                 jsonrpc = "2.0",
-                                id = json["id"],
+                                id = idValue,
                                 error = new { code = -32601, message = "Unknown method" }
                             };
 
                             var sseData = new JavaScriptSerializer().Serialize(response);
 
-                            lock (_sseSessions)
-                            {
-                                var writer = _sseSessions[query];
-                                writer.Write($"id: {json["id"]}\n");
-                                writer.Write($"data: {sseData}\n\n");
-                                writer.Flush();
-                            }
+                            TrySendSse(query, sseData, idValue);
 
                             ctx.Response.StatusCode = 404;
                             ctx.Response.Close();
                         }
                     }
                 }
-                else
-                {
-                    ctx.Response.StatusCode = 404;
-                    ctx.Response.Close();
-                }
-            }
 
-            if (ctx.Request.HttpMethod == "GET")
+        
+
+           else if (ctx.Request.HttpMethod == "GET")
             {
                 var path = ctx.Request.Url.AbsolutePath.ToLowerInvariant();
 
@@ -937,13 +1099,10 @@ namespace DotNetPlugin
                     }
 
                     var writer = new StreamWriter(ctx.Response.OutputStream);
-                    lock (_sseSessions)
-                        _sseSessions[sessionId] = writer;
+                    AddSession(sessionId, writer);
 
                     // Write required handshake format
-                    writer.Write($"event: endpoint\n");
-                    writer.Write($"data: /message?sessionId={sessionId}\n\n");
-                    writer.Flush();
+                    TrySendSse(sessionId, $"/message?sessionId={sessionId}", eventName: "endpoint");
 
                     //string sessionId = "yMy7lcIzpSQT0ZCTrlGbkw"; //Guid.NewGuid().ToString("N");
                 }

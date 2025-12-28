@@ -23,6 +23,7 @@ namespace DotNetPlugin
             menus.Main
                 .AddAndConfigureItem("&Start MCP Server", StartMCPServer).SetIcon(Resources.AboutIcon).Parent
                 .AddAndConfigureItem("&Stop MCP Server", StopMCPServer).SetIcon(Resources.AboutIcon).Parent
+                .AddAndConfigureItem("&Restart Debug Session", RestartDebugSession).SetIcon(Resources.AboutIcon).Parent
                 .AddAndConfigureItem("&About...", OnAboutMenuItem).SetIcon(Resources.AboutIcon);
             //.AddAndConfigureItem("&CustomCommand", ExecuteCustomCommand).SetIcon(Resources.AboutIcon).Parent
             //.AddAndConfigureItem("&DotNetDumpProcess", OnDumpMenuItem).SetHotKey("CTRL+F12").Parent
@@ -34,7 +35,7 @@ namespace DotNetPlugin
 
         public void OnAboutMenuItem(MenuItem menuItem)
         {
-            MessageBox.Show(HostWindow, "x64DbgMCPServer Plugin For x64dbg\nCoded By AgentSmithers", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(HostWindow, "EricParker (@eatericparker)'s Remote MCP for x64dbg\nBased on AgentSmithers", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         public static void OnDumpMenuItem(MenuItem menuItem)
@@ -63,6 +64,11 @@ namespace DotNetPlugin
         public static void StopMCPServer(MenuItem menuItem)
         {
             Bridge.DbgCmdExec("StopMCPServer");
+        }
+
+        public static void RestartDebugSession(MenuItem menuItem)
+        {
+            Bridge.DbgCmdExec("RestartDebugSession");
         }
     }
 }

@@ -90,6 +90,12 @@ namespace DotNetPlugin
         [Command("StartMCPServer", DebugOnly = false)]
         public static void cbStartMCPServer(string[] args)
         {
+            if (GSimpleMcpServer != null)
+            {
+                Console.WriteLine("MCPServer is already initialized.");
+                return;
+            }
+
             Console.WriteLine("Starting MCPServer");
             GSimpleMcpServer = new SimpleMcpServer(typeof(DotNetPlugin.Plugin));
             GSimpleMcpServer.Start();
@@ -99,6 +105,12 @@ namespace DotNetPlugin
         [Command("StopMCPServer", DebugOnly = false)]
         public static void cbStopMCPServer(string[] args)
         {
+            if (GSimpleMcpServer == null)
+            {
+                Console.WriteLine("MCPServer is not running.");
+                return;
+            }
+
             Console.WriteLine("Stopping MCPServer");
             GSimpleMcpServer.Stop();
             GSimpleMcpServer = null;
@@ -122,6 +134,8 @@ namespace DotNetPlugin
         public static bool ExecuteDebuggerCommand(string command)
         {
             Console.WriteLine("Executing DebuggerCommand: " + command);
+
+            TrackInitCommand(command);
             
             // Special handling for potentially problematic commands
             if (command.Trim().ToLower() == "bplist")
@@ -130,6 +144,12 @@ namespace DotNetPlugin
             }
             
             return DbgCmdExec(command);
+        }
+
+        [Command("RestartDebugSession", DebugOnly = false, MCPCmdDescription = "Restart the last debug session (similar to clicking Start after a session ends).")]
+        public static void RestartDebugSession(string[] args = null)
+        {
+            Console.WriteLine(RestartDebugSessionInternal());
         }
 
         private static bool ExecuteBpListSafely()
@@ -287,6 +307,7 @@ namespace DotNetPlugin
             try
             {
                 Console.WriteLine("Executing DebuggerCommandWithVar: " + command + ", resultVar=" + resultVar);
+                TrackInitCommand(command);
                 DbgCmdExec(command);
 
                 if (pollMs > 0 && pollTimeoutMs > 0)
@@ -319,6 +340,7 @@ namespace DotNetPlugin
             try
             {
                 Console.WriteLine("Executing DebuggerCommandWithOutput: " + command);
+                TrackInitCommand(command);
 
                 tempFile = Path.Combine(Path.GetTempPath(), "x64dbg_cmd_" + Guid.NewGuid().ToString("N") + ".log");
 
@@ -1937,7 +1959,402 @@ namespace DotNetPlugin
             }
         }
 
+        #region Reverse Mode / Remote Debugging Commands
 
+        static ReversePollerClient GReversePoller;
+        static FileTransferHandler GFileTransfer;
+        static string GLastDebugPath;
+        static string GLastInitCommand;
+
+        private static void TrackInitCommand(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+                return;
+
+            var trimmed = command.Trim();
+            var lower = trimmed.ToLowerInvariant();
+
+            if (lower.StartsWith("initdebug", StringComparison.Ordinal) ||
+                lower.StartsWith("initdbg", StringComparison.Ordinal) ||
+                lower.StartsWith("init ", StringComparison.Ordinal))
+            {
+                GLastInitCommand = trimmed;
+            }
+        }
+
+        private static void SetLastDebugPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+
+            GLastDebugPath = path.Trim();
+        }
+
+        private static string RestartDebugSessionInternal()
+        {
+            if (Bridge.DbgIsDebugging())
+            {
+                if (Bridge.DbgIsRunning())
+                    return "Debugger is already running.";
+
+                return Bridge.DbgCmdExec("run")
+                    ? "Debugger resumed."
+                    : "Failed to resume the debugger.";
+            }
+
+            if (!string.IsNullOrWhiteSpace(GLastInitCommand))
+            {
+                if (Bridge.DbgCmdExec(GLastInitCommand))
+                    return $"Restarted using: {GLastInitCommand}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(GLastDebugPath))
+            {
+                var initCommand = $"InitDebug \"{GLastDebugPath}\"";
+                return Bridge.DbgCmdExec(initCommand)
+                    ? $"Restarted: {GLastDebugPath}"
+                    : $"Failed to restart from {GLastDebugPath}";
+            }
+
+            return "No previous debug target recorded. Start a session once to seed it.";
+        }
+
+        private static bool TryNormalizeHostUrl(string hostUrl, out string normalized, out string error)
+        {
+            normalized = null;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(hostUrl))
+            {
+                error = "Host URL is required.";
+                return false;
+            }
+
+            hostUrl = hostUrl.Trim();
+
+            if (!hostUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !hostUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                hostUrl = "http://" + hostUrl;
+            }
+
+            if (!Uri.TryCreate(hostUrl, UriKind.Absolute, out var uri))
+            {
+                error = $"Invalid host URL: {hostUrl}";
+                return false;
+            }
+
+            var builder = new UriBuilder(uri.Scheme, uri.Host, uri.Port);
+            normalized = builder.Uri.ToString().TrimEnd('/');
+            return true;
+        }
+
+        // x64dbg command line wrappers (must have string[] args signature)
+        // Note: args[0] contains the full command line, we need to parse it ourselves
+        [Command("StartReverseMode", DebugOnly = false)]
+        public static void cbStartReverseMode(string[] args)
+        {
+            // x64dbg passes the full command line in args[0], need to split it
+            string[] parts = args[0].Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+
+            // parts[0] = command name, parts[1] = host:port, parts[2] = token
+            if (parts.Length < 3)
+            {
+                Console.WriteLine("Usage: StartReverseMode <host:port> <authToken>");
+                Console.WriteLine("Example: StartReverseMode 192.168.1.100:50301 mysecrettoken");
+                Console.WriteLine("(http:// prefix is added automatically)");
+                return;
+            }
+
+            if (!TryNormalizeHostUrl(parts[1], out var hostUrl, out var error))
+            {
+                Console.WriteLine($"Error: {error}");
+                return;
+            }
+
+            string authToken = parts[2];
+            string result = StartReverseModeImpl(hostUrl, authToken);
+            Console.WriteLine(result);
+        }
+
+        [Command("StopReverseMode", DebugOnly = false)]
+        public static void cbStopReverseMode(string[] args)
+        {
+            string result = StopReverseModeImpl();
+            Console.WriteLine(result);
+        }
+
+        [Command("ReverseModeStatus", DebugOnly = false)]
+        public static void cbReverseModeStatus(string[] args)
+        {
+            string result = ReverseModeStatusImpl();
+            Console.WriteLine(result);
+        }
+
+        // MCP-callable versions (for AI assistants)
+        [Command("StartReverseModeImpl", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "Start reverse polling mode to connect to a remote relay server")]
+        public static string StartReverseModeImpl(string hostUrl, string authToken)
+        {
+            if (GReversePoller != null && GReversePoller.IsRunning)
+            {
+                return "Reverse mode is already running. Stop it first with StopReverseMode.";
+            }
+
+            try
+            {
+                if (!TryNormalizeHostUrl(hostUrl, out var normalizedHostUrl, out var error))
+                {
+                    return $"Failed to start reverse mode: {error}";
+                }
+
+                // Get the commands dictionary from the MCP server or build it ourselves
+                var commands = new Dictionary<string, System.Reflection.MethodInfo>(StringComparer.OrdinalIgnoreCase);
+                foreach (var method in typeof(Plugin).GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+                {
+                    var attr = method.GetCustomAttributes(typeof(CommandAttribute), false).FirstOrDefault() as CommandAttribute;
+                    if (attr != null)
+                        commands[attr.Name] = method;
+                }
+
+                GReversePoller = new ReversePollerClient(normalizedHostUrl, authToken, commands);
+                GFileTransfer = new FileTransferHandler(normalizedHostUrl, authToken);
+
+                GReversePoller.Start();
+                GReversePoller.ReportCapabilities();
+
+                return $"Reverse mode started. Client ID: {GReversePoller.ClientId}, Host: {GReversePoller.HostUrl}";
+            }
+            catch (Exception ex)
+            {
+                return $"Failed to start reverse mode: {ex.Message}";
+            }
+        }
+
+        [Command("StopReverseModeImpl", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "Stop reverse polling mode")]
+        public static string StopReverseModeImpl()
+        {
+            if (GReversePoller == null || !GReversePoller.IsRunning)
+            {
+                return "Reverse mode is not running.";
+            }
+
+            GReversePoller.Stop();
+            GReversePoller = null;
+            GFileTransfer = null;
+
+            return "Reverse mode stopped.";
+        }
+
+        [Command("ReverseModeStatusImpl", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "Get the status of reverse polling mode")]
+        public static string ReverseModeStatusImpl()
+        {
+            if (GReversePoller == null || !GReversePoller.IsRunning)
+            {
+                return "Reverse mode is not running.";
+            }
+
+            return $"Reverse mode running. Client ID: {GReversePoller.ClientId}, Host: {GReversePoller.HostUrl}";
+        }
+
+        #endregion
+
+        #region File Transfer Commands
+
+        [Command("UploadAndDebug", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "Download a file from the host and launch it in x64dbg for debugging")]
+        public static string UploadAndDebug(string fileName)
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            try
+            {
+                string tempPath = Path.Combine(Path.GetTempPath(), fileName);
+
+                if (!GFileTransfer.DownloadFile(fileName, tempPath))
+                {
+                    return $"Error: Failed to download file '{fileName}' from host.";
+                }
+
+                // Launch in x64dbg
+                Bridge.DbgCmdExecDirect($"init \"{tempPath}\"");
+
+                return $"File '{fileName}' downloaded and launched for debugging. Path: {tempPath}";
+            }
+            catch (Exception ex)
+            {
+                return $"Error: {ex.Message}";
+            }
+        }
+
+        [Command("UploadAndRun", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "Download a file from the host and run it without debugging")]
+        public static string UploadAndRun(string fileName, string arguments = "")
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            try
+            {
+                string tempPath = Path.Combine(Path.GetTempPath(), fileName);
+
+                if (!GFileTransfer.DownloadFile(fileName, tempPath))
+                {
+                    return $"Error: Failed to download file '{fileName}' from host.";
+                }
+
+                // Run the file
+                var process = Process.Start(new ProcessStartInfo
+                {
+                    FileName = tempPath,
+                    Arguments = arguments,
+                    UseShellExecute = true
+                });
+
+                return $"File '{fileName}' downloaded and executed. PID: {process?.Id ?? -1}";
+            }
+            catch (Exception ex)
+            {
+                return $"Error: {ex.Message}";
+            }
+        }
+
+        [Command("UploadDllAndInject", DebugOnly = true, MCPOnly = true, MCPCmdDescription = "Download a DLL from the host and inject it into a process")]
+        public static string UploadDllAndInject(string fileName, int targetPid)
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            try
+            {
+                string tempPath = Path.Combine(Path.GetTempPath(), fileName);
+
+                if (!GFileTransfer.DownloadFile(fileName, tempPath))
+                {
+                    return $"Error: Failed to download file '{fileName}' from host.";
+                }
+
+                // Inject using x64dbg command
+                Bridge.DbgCmdExecDirect($"InjectDLL {targetPid}, \"{tempPath}\"");
+
+                return $"DLL '{fileName}' downloaded and injected into PID {targetPid}. Path: {tempPath}";
+            }
+            catch (Exception ex)
+            {
+                return $"Error: {ex.Message}";
+            }
+        }
+
+        [Command("ScyllaDumpToHost", DebugOnly = true, MCPOnly = true, MCPCmdDescription = "Dump the current debugged process using Scylla and upload to host")]
+        public static string ScyllaDumpToHost(string outputName)
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            try
+            {
+                // Get current module info
+                var addr = Bridge.DbgValFromString("cip");
+                var modinfo = new Module.ModuleInfo();
+                if (!Module.InfoFromAddr(addr, ref modinfo))
+                {
+                    return "Error: Failed to get module info. Make sure a process is being debugged.";
+                }
+
+                // Create temp file for dump
+                string tempPath = Path.Combine(Path.GetTempPath(), outputName);
+
+                // Dump using TitanEngine
+                var hProcess = Bridge.DbgValFromString("$hProcess");
+                if (!TitanEngine.DumpProcess((nint)hProcess, (nint)modinfo.@base, tempPath, addr))
+                {
+                    return "Error: DumpProcess failed.";
+                }
+
+                // Upload to host
+                if (!GFileTransfer.UploadFile(tempPath, outputName))
+                {
+                    return $"Dump succeeded but upload failed. Local path: {tempPath}";
+                }
+
+                // Clean up temp file
+                try { File.Delete(tempPath); } catch { }
+
+                return $"Process dumped and uploaded to host as '{outputName}'";
+            }
+            catch (Exception ex)
+            {
+                return $"Error: {ex.Message}";
+            }
+        }
+
+        [Command("MemoryDumpToHost", DebugOnly = true, MCPOnly = true, MCPCmdDescription = "Dump a memory region and upload to host")]
+        public static string MemoryDumpToHost(string address, int size, string outputName)
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            try
+            {
+                // Parse address
+                nuint addr = Bridge.DbgValFromString(address);
+                if (addr == 0)
+                {
+                    return $"Error: Invalid address '{address}'";
+                }
+
+                // Read memory
+                byte[] buffer = new byte[size];
+                if (!Bridge.DbgMemRead(addr, buffer, (nuint)size))
+                {
+                    return $"Error: Failed to read {size} bytes from {address}";
+                }
+
+                // Upload to host
+                if (!GFileTransfer.UploadBytes(buffer, outputName))
+                {
+                    return $"Error: Failed to upload memory dump to host.";
+                }
+
+                return $"Memory region {address} ({size} bytes) uploaded to host as '{outputName}'";
+            }
+            catch (Exception ex)
+            {
+                return $"Error: {ex.Message}";
+            }
+        }
+
+        [Command("ListHostUploads", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "List files available for download from host")]
+        public static string ListHostUploads()
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            return GFileTransfer.ListUploads();
+        }
+
+        [Command("ListHostDownloads", DebugOnly = false, MCPOnly = true, MCPCmdDescription = "List files that have been uploaded to host")]
+        public static string ListHostDownloads()
+        {
+            if (GFileTransfer == null)
+            {
+                return "Error: Reverse mode is not running. Start it first with StartReverseMode.";
+            }
+
+            return GFileTransfer.ListDownloads();
+        }
+
+        #endregion
 
 
 

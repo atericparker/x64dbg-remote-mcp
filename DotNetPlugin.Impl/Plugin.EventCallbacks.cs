@@ -17,6 +17,9 @@ namespace DotNetPlugin
             var szFileName = info.szFileName.GetValue();
             LogInfo($"debugging of file {szFileName} started!");
             GSimpleMcpServer.IsActivelyDebugging = true;
+            SetLastDebugPath(szFileName);
+            if (GReversePoller != null && GReversePoller.IsRunning)
+                GReversePoller.ReportCapabilities();
         }
 
         [EventCallback(Plugins.CBTYPE.CB_STOPDEBUG)]
@@ -24,6 +27,8 @@ namespace DotNetPlugin
         {
             LogInfo($"debugging stopped!");
             GSimpleMcpServer.IsActivelyDebugging = false;
+            if (GReversePoller != null && GReversePoller.IsRunning)
+                GReversePoller.ReportCapabilities();
         }
 
         [EventCallback(Plugins.CBTYPE.CB_CREATEPROCESS)]
@@ -37,6 +42,7 @@ namespace DotNetPlugin
             string DebugFileName = info.DebugFileName.GetValue();
             var fdProcessInfo = info.fdProcessInfo;
             LogInfo($"Create process {DebugFileName}");
+            SetLastDebugPath(DebugFileName);
         }
 
         [EventCallback(Plugins.CBTYPE.CB_LOADDLL)]
